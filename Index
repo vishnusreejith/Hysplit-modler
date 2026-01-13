@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Wildfire Dispersion Simulator</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Leaflet CSS & JS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    
+    <!-- Leaflet Heat (for KDE equivalent) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.heat/0.2.0/leaflet-heat.js"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+        #map { height: 100%; width: 100%; z-index: 0; }
+        .leaflet-container { background: #f3f4f6; } /* Light map background */
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        const App = () => {
+            // -- State: Inputs based on your R code parameters --
+            const [inputs, setInputs] = useState({
+                lat: 9.63492,
+                lon: 76.51691,
+                height: 5,         // Emission height (m)
+                rate: 0.409,       // Emission rate
+                pdiam: 2.5,        // Particle diameter (microns)
+                density: 1.5,      // Particle density (g/cc)
+                shape_factor: 0.6, 
+                start_date: "2021-12-18",
+                start_time: "14:30",
+                end_date: "2021-12-18",
+                end_time: "19:30",
+                // Extra simulation params that HYSPLIT usually reads from met files
+                wind_speed: 12,    // km/h
+                wind_dir: 225,     // degrees (direction blowing FROM)
+                turbulence: 1.0    // dispersion factor
+            });
+
+            const [simulating, setSimulating] = useState(false);
+            const [isLoadingWeather, setIsLoadingWeather] = useState(false); // New State
+            const [stats, setStats] = useState(null);
+            
+            const mapRef = useRef(null);
+            const mapInstanceRef = useRef(null);
+            const layersRef = useRef({
+                heat: null,
+                particles: null,
+                source: null
+            });
+
+            // Initialize Map
+            useEffect(() => {
+                if (!mapInstanceRef.current && mapRef.current) {
+                    mapInstanceRef.current = L.map(mapRef.current).setView([inputs.lat, inputs.lon], 11);
+
+                    // Changed to standard OpenStreetMap (Light)
+                    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+                        maxZoom: 19
+                    }).addTo(mapInstanceRef.current);
+                    
+                    // Add Source Marker
+                    updateSourceMarker(inputs.lat, inputs.lon);
+                }
+            }, []);
+
+            // Update source marker when inputs change
+            useEffect(() => {
+                if(mapInstanceRef.current) {
+                    updateSourceMarker(inputs.lat, inputs.lon);
+                    // Optional: Pan to new location if it changes significantly
+                    // mapInstanceRef.current.panTo([inputs.lat, inputs.lon]); 
+                }
+            }, [inputs.lat, inputs.lon]);
+
+            const updateSourceMarker = (lat, lon) => {
+                if (layersRef.current.source) {
+                    mapInstanceRef.current.removeLayer(layersRef.current.source);
+                }
+                const icon = L.divIcon({
+                    className: 'custom-div-icon',
+                    html: `<div style="background-color: #ef4444; width: 16px; height: 16px; border-radius: 50%; border: 2px solid white; box-shadow: 0 0 10px #ef4444;"></div>`,
+                    iconSize: [16, 16],
+                    iconAnchor: [8, 8]
+                });
+                layersRef.current.source = L.marker([lat, lon], { icon }).addTo(mapInstanceRef.current);
+            };
+
+            const handleInputChange = (e) => {
+                const { name, value, type } = e.target;
+                setInputs(prev => ({
+                    ...prev,
+                    // Only parse as number if it is explicitly a number input
+                    // This fixes the issue where "14:30" (time) was being parsed as 14
+                    [name]: type === 'number' ? (parseFloat(value) || value) : value
+                }));
+            };
+
+            // -- Weather Data Fetching --
+            const fetchRealWeather = async () => {
+                setIsLoadingWeather(true);
+                try {
+                    // Use Open-Meteo Archive API (Free, Open Source)
+                    // We request wind_speed_10m (km/h) and wind_direction_10m
+                    // timezone=auto ensures we align with the local time inputs roughly
+                    const url = `https://archive-api.open-meteo.com/v1/archive?latitude=${inputs.lat}&longitude=${inputs.lon}&start_date=${inputs.start_date}&end_date=${inputs.end_date}&hourly=wind_speed_10m,wind_direction_10m&timezone=auto`;
+                    
+                    const response = await fetch(url);
+                    if (!response.ok) throw new Error("Weather API Error");
+                    const data = await response.json();
+
+                    // Helper to parse "YYYY-MM-DDTHH:mm" strings to timestamp
+                    // Note: API returns ISO strings, inputs are YYYY-MM-DD
+                    const getTimestamp = (dateStr, timeStr) => new Date(`${dateStr}T${timeStr}`).getTime();
+                    
+                    const startTs = getTimestamp(inputs.start_date, inputs.start_time);
+                    const endTs = getTimestamp(inputs.end_date, inputs.end_time);
+
+                    let speedSum = 0;
+                    let uSum = 0; // East-West vector component
+                    let vSum = 0; // North-South vector component
+                    let count = 0;
+
+                    if (data.hourly && data.hourly.time) {
+                        data.hourly.time.forEach((t, i) => {
+                            const rowTs = new Date(t).getTime();
+                            // Filter for data points roughly within our specific time window
+                            if (rowTs >= startTs && rowTs <= endTs) {
+                                const s = data.hourly.wind_speed_10m[i];
+                                const d = data.hourly.wind_direction_10m[i];
+                                
+                                if (s !== null && d !== null) {
+                                    speedSum += s;
+                                    
+                                    // Vector math for circular mean of degrees (Average of 350 and 10 is 0, not 180)
+                                    // d is "Degrees from North". 
+                                    const rad = d * (Math.PI / 180);
+                                    uSum += Math.sin(rad);
+                                    vSum += Math.cos(rad);
+                                    
+                                    count++;
+                                }
+                            }
+                        });
+                    }
+
+                    if (count > 0) {
+                        const avgSpeed = speedSum / count;
+                        
+                        // Calculate average angle from vector components
+                        let avgDir = Math.atan2(uSum / count, vSum / count) * (180 / Math.PI);
+                        if (avgDir < 0) avgDir += 360;
+
+                        setInputs(prev => ({
+                            ...prev,
+                            wind_speed: parseFloat(avgSpeed.toFixed(1)),
+                            wind_dir: Math.round(avgDir)
+                        }));
+                        
+                        // Don't use alert, just update UI implicitly or show small note? 
+                        // We'll use a small non-blocking notification approach by temporarily setting stats
+                        // or just rely on the inputs updating visibly.
+                        alert(`Weather updated for ${inputs.start_date}!\nAvg Speed: ${avgSpeed.toFixed(1)} km/h\nAvg Direction: ${Math.round(avgDir)}°`);
+                    } else {
+                        alert("No specific hourly data found for this exact time range. Ensure the dates are in the past.");
+                    }
+
+                } catch (err) {
+                    console.error(err);
+                    alert("Failed to fetch historical weather. Note: This uses the Archive API which requires past dates.");
+                } finally {
+                    setIsLoadingWeather(false);
+                }
+            };
+
+            // -- Physics Simulation Engine --
+            // This approximates HYSPLIT behavior using JS math
+            const runSimulation = () => {
+                setSimulating(true);
+
+                // 1. Clear previous layers
+                if (layersRef.current.heat) mapInstanceRef.current.removeLayer(layersRef.current.heat);
+                if (layersRef.current.particles) mapInstanceRef.current.removeLayer(layersRef.current.particles);
+
+                setTimeout(() => {
+                    // 2. Parse Time
+                    const start = new Date(`${inputs.start_date}T${inputs.start_time}`);
+                    const end = new Date(`${inputs.end_date}T${inputs.end_time}`);
+                    const durationHours = (end - start) / (1000 * 60 * 60);
+
+                    if (durationHours <= 0) {
+                        alert("End time must be after start time.");
+                        setSimulating(false);
+                        return;
+                    }
+
+                    // 3. Determine Particle Count based on rate & duration (scaled for browser performance)
+                    // HYSPLIT tracks masses, here we track representative particles
+                    const rawParticleCount = inputs.rate * durationHours * 1000; 
+                    const particleCount = Math.min(Math.max(rawParticleCount, 500), 5000); // Clamp between 500 and 5000 for display
+
+                    // 4. Physics Constants
+                    // Convert wind speed (km/h) to degrees/hour approx (very rough, varies by latitude)
+                    // 1 deg lat ~ 111km. 
+                    const kmPerDeg = 111;
+                    const windSpeedDeg = inputs.wind_speed / kmPerDeg; // deg/hour
+                    const windRad = (inputs.wind_dir - 180) * (Math.PI / 180); // Blowing FROM, so vector is towards opposite
+
+                    const particles = [];
+                    const heatPoints = [];
+
+                    // 5. Generate Particles
+                    for (let i = 0; i < particleCount; i++) {
+                        // Random emission time within window
+                        const t = Math.random() * durationHours;
+                        
+                        // Age of particle (how long it has been flying)
+                        const age = durationHours - t; 
+
+                        // Advection (Movement by wind)
+                        // x = x0 + u*t
+                        let latDisp = (Math.cos(windRad) * windSpeedDeg * age);
+                        let lonDisp = (Math.sin(windRad) * windSpeedDeg * age);
+
+                        // Diffusion (Random Walk / Turbulence)
+                        // Spread increases with square root of time (age)
+                        // Modified by turbulence factor
+                        const diffusionScale = 0.005 * inputs.turbulence * Math.sqrt(age);
+                        const randLat = (Math.random() - 0.5) * diffusionScale;
+                        const randLon = (Math.random() - 0.5) * diffusionScale;
+
+                        // Deposition / Settling Physics
+                        // Heavier/Larger particles fall faster and stop traveling.
+                        // Stoke's law approximation logic:
+                        // Settling Velocity (Vs) is proportional to Diameter^2 * Density
+                        // We simulate this by checking if a particle "grounded" before current time.
+                        const settlingFactor = (Math.pow(inputs.pdiam, 2) * inputs.density) / 10; 
+                        // If settlingFactor is high, particle might not survive the full 'age' distance
+                        // We'll shorten the travel distance for settled particles
+                        const survivalProb = Math.exp(-settlingFactor * age * 0.1);
+                        const actuallyTraveled = (Math.random() > survivalProb) ? age * Math.random() : age;
+
+                        // Recalculate disp based on actual travel time
+                        latDisp = (Math.cos(windRad) * windSpeedDeg * actuallyTraveled);
+                        lonDisp = (Math.sin(windRad) * windSpeedDeg * actuallyTraveled);
+
+                        const finalLat = inputs.lat + latDisp + randLat;
+                        const finalLon = inputs.lon + lonDisp + randLon;
+
+                        particles.push([finalLat, finalLon]);
+                        // Heatmap intensity based on density (heavier particles might be more intense source?)
+                        heatPoints.push([finalLat, finalLon, 0.5]); 
+                    }
+
+                    // 6. Draw on Map
+                    
+                    // Heatmap (KDE)
+                    layersRef.current.heat = L.heatLayer(heatPoints, {
+                        radius: 25,
+                        blur: 15,
+                        maxZoom: 17,
+                        gradient: {0.4: 'blue', 0.65: 'lime', 1: 'red'}
+                    }).addTo(mapInstanceRef.current);
+
+                    // Scatter Plot (Particles)
+                    // We create a FeatureGroup for circles
+                    const particleCircles = particles.map(p => L.circleMarker(p, {
+                        radius: 1,
+                        color: 'transparent', // No border
+                        fillColor: '#FFFFFF',
+                        fillOpacity: 0.4
+                    }));
+                    
+                    layersRef.current.particles = L.featureGroup(particleCircles).addTo(mapInstanceRef.current);
+
+                    setStats({
+                        count: particleCount,
+                        duration: durationHours.toFixed(2),
+                        maxDist: (windSpeedDeg * kmPerDeg * durationHours).toFixed(1)
+                    });
+                    
+                    setSimulating(false);
+
+                    // Fit bounds to show dispersion plume
+                    const group = L.featureGroup([...particleCircles, layersRef.current.source]);
+                    mapInstanceRef.current.fitBounds(group.getBounds(), { padding: [50, 50] });
+
+                }, 500); // Artificial delay for UI feel
+            };
+
+            return (
+                <div className="flex h-screen w-screen bg-gray-900 text-white overflow-hidden">
+                    
+                    {/* Sidebar Controls */}
+                    <div className="w-96 flex-shrink-0 flex flex-col border-r border-gray-700 bg-gray-800 shadow-xl z-20 overflow-y-auto">
+                        <div className="p-6 border-b border-gray-700">
+                            <h1 className="text-xl font-bold flex items-center gap-2 text-red-400">
+                                <i data-lucide="flame"></i>
+                                HYSPLIT Simulator
+                            </h1>
+                            <p className="text-xs text-gray-400 mt-1">
+                                Browser-based dispersion approximation
+                            </p>
+                        </div>
+
+                        <div className="p-6 space-y-6">
+                            
+                            {/* Location Section */}
+                            <div className="space-y-3">
+                                <h3 className="text-sm font-semibold text-gray-300 uppercase tracking-wider">Source Location</h3>
+                                <div className="grid grid-cols-2 gap-3">
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Lat</label>
+                                        <input type="number" step="0.00001" name="lat" value={inputs.lat} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-red-500 outline-none transition" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Lon</label>
+                                        <input type="number" step="0.00001" name="lon" value={inputs.lon} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-red-500 outline-none transition" />
+                                    </div>
+                                    <div className="col-span-2">
+                                        <label className="block text-xs text-gray-400 mb-1">Emission Height (m)</label>
+                                        <input type="number" name="height" value={inputs.height} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-red-500 outline-none transition" />
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Particle Physics Section */}
+                            <div className="space-y-3">
+                                <h3 className="text-sm font-semibold text-gray-300 uppercase tracking-wider">Particle Physics</h3>
+                                <div className="grid grid-cols-2 gap-3">
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Rate (mass/hr)</label>
+                                        <input type="number" name="rate" value={inputs.rate} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-red-500 outline-none transition" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Shape Factor</label>
+                                        <input type="number" name="shape_factor" value={inputs.shape_factor} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-red-500 outline-none transition" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Diameter (µm)</label>
+                                        <input type="number" name="pdiam" value={inputs.pdiam} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-red-500 outline-none transition" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Density (g/cc)</label>
+                                        <input type="number" name="density" value={inputs.density} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-red-500 outline-none transition" />
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Meteorology (Mocking GDAS1) */}
+                            <div className="space-y-3">
+                                <div className="flex justify-between items-center">
+                                    <h3 className="text-sm font-semibold text-gray-300 uppercase tracking-wider">Meteorology</h3>
+                                    <button 
+                                        onClick={fetchRealWeather}
+                                        disabled={isLoadingWeather}
+                                        className="text-[10px] bg-blue-900/50 hover:bg-blue-800 text-blue-200 px-2 py-1 rounded border border-blue-800 transition flex items-center gap-1"
+                                        title="Fetch historical wind data from Open-Meteo"
+                                    >
+                                        {isLoadingWeather ? 'Loading...' : 'Fetch Historical Data'}
+                                        <i data-lucide="cloud-lightning" className="w-3 h-3"></i>
+                                    </button>
+                                </div>
+                                <div className="grid grid-cols-2 gap-3">
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Wind From (deg)</label>
+                                        <input type="number" name="wind_dir" value={inputs.wind_dir} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-blue-500 outline-none transition" />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-gray-400 mb-1">Wind Speed (km/h)</label>
+                                        <input type="number" name="wind_speed" value={inputs.wind_speed} onChange={handleInputChange} 
+                                            className="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 text-sm focus:border-blue-500 outline-none transition" />
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Timing Section */}
+                            <div className="space-y-3">
+                                <h3 className="text-sm font-semibold text-gray-300 uppercase tracking-wider">Release Duration</h3>
+                                <div className="grid grid-cols-1 gap-2">
+                                    <div className="flex gap-2">
+                                        <input type="date" name="start_date" value={inputs.start_date} onChange={handleInputChange} className="bg-gray-900 border border-gray-600 rounded px-2 py-1 text-xs w-full"/>
+                                        <input type="time" name="start_time" value={inputs.start_time} onChange={handleInputChange} className="bg-gray-900 border border-gray-600 rounded px-2 py-1 text-xs w-full"/>
+                                    </div>
+                                    <div className="text-center text-gray-500 text-xs">to</div>
+                                    <div className="flex gap-2">
+                                        <input type="date" name="end_date" value={inputs.end_date} onChange={handleInputChange} className="bg-gray-900 border border-gray-600 rounded px-2 py-1 text-xs w-full"/>
+                                        <input type="time" name="end_time" value={inputs.end_time} onChange={handleInputChange} className="bg-gray-900 border border-gray-600 rounded px-2 py-1 text-xs w-full"/>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <button 
+                                onClick={runSimulation}
+                                disabled={simulating}
+                                className={`w-full py-3 rounded font-bold text-sm uppercase tracking-wide shadow-lg transform transition active:scale-95 ${simulating ? 'bg-gray-600 cursor-not-allowed' : 'bg-red-600 hover:bg-red-500 text-white'}`}
+                            >
+                                {simulating ? 'Calculating Dispersion...' : 'Run Simulation'}
+                            </button>
+
+                            {stats && (
+                                <div className="bg-gray-900 p-4 rounded border border-gray-700 mt-4 text-xs space-y-1">
+                                    <p className="text-gray-400">Particles Simulated: <span className="text-white">{stats.count}</span></p>
+                                    <p className="text-gray-400">Duration: <span className="text-white">{stats.duration} hours</span></p>
+                                    <p className="text-gray-400">Plume Length (approx): <span className="text-white">{stats.maxDist} km</span></p>
+                                </div>
+                            )}
+
+                        </div>
+                    </div>
+
+                    {/* Map Area */}
+                    <div className="flex-grow relative">
+                        <div id="map" ref={mapRef}></div>
+                        
+                        {/* Legend Overlay - Made Compact */}
+                        <div className="absolute bottom-4 right-4 bg-gray-900/90 backdrop-blur border border-gray-700 p-2 rounded shadow-xl z-10 text-[10px] w-auto">
+                            <h4 className="font-bold mb-1 text-gray-300">Density (KDE)</h4>
+                            <div className="flex items-center gap-1.5 mb-0.5">
+                                <div className="w-3 h-3 rounded bg-blue-600 opacity-60"></div>
+                                <span>Low</span>
+                            </div>
+                            <div className="flex items-center gap-1.5 mb-0.5">
+                                <div className="w-3 h-3 rounded bg-green-500 opacity-60"></div>
+                                <span>Medium</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                                <div className="w-3 h-3 rounded bg-red-600 opacity-60"></div>
+                                <span>High</span>
+                            </div>
+                            <div className="mt-1 pt-1 border-t border-gray-700">
+                                <div className="flex items-center gap-1.5">
+                                    <div className="w-2 h-2 rounded-full bg-red-500 border border-white"></div>
+                                    <span>Source</span>
+                                </div>
+                                <div className="flex items-center gap-1.5 mt-0.5">
+                                    <div className="w-1.5 h-1.5 rounded-full bg-white opacity-50"></div>
+                                    <span>Particle</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+        
+        // Initialize Icons
+        setTimeout(() => lucide.createIcons(), 100);
+    </script>
+</body>
+</html>
